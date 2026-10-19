@@ -248,6 +248,25 @@
     return sides;
   }
 
+  // Zeilen aus den Linien (je {L: [...], R: [...]}, nach Linie sortiert) -> [[links, rechts], ...] (fehlend: null).
+  // Fährt eine Linie in beide Richtungen, stehen sie nebeneinander. Was nur in eine Richtung fährt
+  // (Endhaltestelle, abends) oder überzählig ist (S1 nach Freising und zum Flughafen), rückt in seiner
+  // Spalte auf – sonst stünde es allein neben einer Lücke (Arabellapark: acht Zeilen, jede halb leer).
+  // Wie pack_rows im Plugin.
+  function packRows(groups) {
+    var rows = [], L = [], R = [];
+    function put(ls, rs) {
+      for (var i = 0; i < Math.max(ls.length, rs.length); i++) { rows.push([ls[i] || null, rs[i] || null]); }
+    }
+    groups.forEach(function (g) {
+      var n = Math.min(g.L.length, g.R.length);
+      if (n) { put(L, R); L = []; R = []; put(g.L.slice(0, n), g.R.slice(0, n)); }
+      L = L.concat(g.L.slice(n)); R = R.concat(g.R.slice(n));
+    });
+    put(L, R);
+    return rows;
+  }
+
   // ---------- Meldungen ----------
   // Meldungen zu diesen Linien, die jetzt gelten oder bis untilMs (Standard: 12 h) beginnen
   function buildAlerts(messages, labels, nowMs, fmt, untilMs) {
@@ -555,7 +574,7 @@
     attachHints: attachHints, attachRestHints: attachRestHints, buildWeather: buildWeather, sameDest: sameDest, direction: direction,
     shortLabel: shortLabel, stripDirection: stripDirection, resolveStation: resolveStation,
     searchStations: searchStations, fetchDepartures: fetchDepartures, fetchAhead: fetchAhead, fetchNearby: fetchNearby, locate: locate,
-    directionSides: directionSides, angleToCenter: angleToCenter, headingGap: headingGap, distKm: distKm, fetchMessages: fetchMessages,
+    directionSides: directionSides, packRows: packRows, angleToCenter: angleToCenter, headingGap: headingGap, distKm: distKm, fetchMessages: fetchMessages,
     fetchWeather: fetchWeather, mergeDepartures: mergeDepartures, depTime: depTime, robustHorizon: robustHorizon,
     fetchRadar: fetchRadar, inRadarRange: inRadarRange, radarSeries: radarSeries, modelSeries: modelSeries, rainHint: rainHint
   };

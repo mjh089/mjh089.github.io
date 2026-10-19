@@ -333,6 +333,8 @@
     var shown = cards.concat(dormant);
     var st = state.stations && state.stations[0];
     var sides = settings.d && st && typeof st.latitude === "number" ? A.directionSides(shown, [st.latitude, st.longitude], coordsOf) : null;
+    // fahren alle Linien in dieselbe Richtung (Endhaltestelle am Stadtrand), wäre eine Spalte leer: eine Liste, wie im Plugin
+    if (sides && !(shown.some(function (c) { return sides.get(c) === "L"; }) && shown.some(function (c) { return sides.get(c) === "R"; }))) { sides = null; }
     var split = !!sides;
     var groups = new Map();
     shown.forEach(function (c) {
@@ -347,15 +349,14 @@
     });
     rows.className = "rows" + (split ? "" : " rows--single");
     $("heads").hidden = !split;
-    $("heads").classList.toggle("heads--one", list.length < 2);   // breit: zweite Überschrift nur bei zwei Linien
-    list.forEach(function (g) {
-      var n = split ? Math.max(g.L.length, g.R.length) : g.L.length;
-      for (var i = 0; i < n; i++) {
-        var row = el("div", "row");
-        row.appendChild(g.L[i] ? card(g.L[i], now) : el("div", "gap"));
-        if (split) { row.appendChild(g.R[i] ? card(g.R[i], now) : el("div", "gap")); }
-        rows.appendChild(row);
-      }
+    var pairs = split ? A.packRows(list) : [];
+    if (!split) { list.forEach(function (g) { g.L.forEach(function (c) { pairs.push([c]); }); }); }
+    $("heads").classList.toggle("heads--one", pairs.length < 2);   // breit: zweite Überschrift nur bei zwei Zeilen
+    pairs.forEach(function (pair) {
+      var row = el("div", "row");
+      row.appendChild(pair[0] ? card(pair[0], now) : el("div", "gap"));
+      if (split) { row.appendChild(pair[1] ? card(pair[1], now) : el("div", "gap")); }
+      rows.appendChild(row);
     });
     if (!list.length) { empty.hidden = false; empty.textContent = state.error ? "Keine aktuellen Daten." : "Derzeit keine Abfahrten."; }
     $("stand").textContent = "Stand " + secF.format(new Date(state.fetchedAt)) + " Uhr · aktualisiert sich alle 30 Sekunden, solange die Seite offen ist.";
