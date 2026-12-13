@@ -42,9 +42,12 @@
 
   var timeF = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   var secF = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
-  var dayF = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit" });
+  // erstes Öffnen: so lange höchstens auf die weiteren Fenster (und die Lage der Ziele, die Meldungen) warten, dann
+  // zeichnen – tagsüber reichen 1–2 weitere Fenster, abends und nachts (bis 7 Uhr früh) braucht es meist alle vier
+  var WAIT_AHEAD = 1500, WAIT_AHEAD_NIGHT = 4500;   // abends 4 weitere Fenster: Mobilfunk braucht oft 0,6–0,9 s je Abruf
+  var msgRetry = { at: 0, fails: 0 };   // Meldungen ausgefallen: Pause 2, 4, 8, höchstens 10 Min. (der Feed ist ~370 KB)
   function hhmm(ms) { return timeF.format(new Date(ms)); }
-  function serviceDay(ms) { return dayF.format(new Date(ms - 4 * 3600000)); }   // Betriebstag wechselt um 4 Uhr
+  var serviceDay = A.serviceDay;   // Betriebstag: wechselt um 4 Uhr Münchner Zeit (auch in den Nächten der Zeitumstellung)
   function $(id) { return document.getElementById(id); }
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -100,7 +103,7 @@
 
   var settings = readSettings();
   function freshState(keep) {
-    return { stations: null, raw: null, horizon: null, fetchedAt: 0, triedAt: 0, failures: 0,
+    return { stations: null, first: null, raw: null, horizon: null, fetchedAt: 0, triedAt: 0, failures: 0,
              messages: keep ? keep.messages : null, msgAt: keep ? keep.msgAt : 0, wx: null, wxAt: 0, radar: null, radarAt: 0,
              error: null, loading: false };
   }
@@ -121,71 +124,105 @@
       return slim;
     });
   }
+  // Jeder Abruf gehört zu dem Zustand, mit dem er begann (mine): Wird inzwischen eine andere Haltestelle gewählt
+  // (neuer Zustand), landet die Antwort nicht mehr unter dem neuen Titel – auch Wetter und Radar nicht.
   function load() {
     if (!settings.h || state.loading) { return; }
-    state.loading = true;
+    var mine = state;
+    mine.loading = true;
     var started = Date.now();
-    state.triedAt = started;
-    (state.stations ? Promise.resolve(state.stations) : resolveAll(settings.h)).then(function (sts) {
-      if (!sts) { state.error = "Haltestelle „" + settings.h + "“ nicht gefunden – bitte unter „Ändern“ prüfen."; state.failures++; return null; }
-      state.stations = sts;
+    mine.triedAt = started;
+    (mine.stations ? Promise.resolve(mine.stations) : resolveAll(settings.h)).then(function (sts) {
+      if (state !== mine) { return null; }
+      if (!sts) { mine.error = "Haltestelle „" + settings.h + "“ nicht gefunden – bitte unter „Ändern“ prüfen."; mine.failures++; return null; }
+      mine.stations = sts;
       var jobs = sts.map(function (s) { return A.fetchDepartures(s.globalId).catch(function () { return null; }); });
-      var side = [];
-      if (settings.m && (!state.messages || started - state.msgAt > SLOW)) {   // Meldungen nur, wenn gewünscht (~370 KB)
-        side.push(A.fetchMessages().then(function (m) { if (Array.isArray(m)) { state.messages = m; state.msgAt = Date.now(); } }, function () {}));
+      var side = [], msgs = null;
+      if (settings.m && (!mine.messages || started - mine.msgAt > SLOW) && started >= msgRetry.at) {   // Meldungen nur, wenn gewünscht (~370 KB)
+        var noMsgs = function () { msgRetry.fails++; msgRetry.at = Date.now() + Math.min(10 * 60000, 60000 * Math.pow(2, msgRetry.fails)); };
+        msgs = A.fetchMessages().then(function (m) {
+          if (Array.isArray(m)) { mine.messages = m; mine.msgAt = Date.now(); msgRetry.fails = 0; msgRetry.at = 0; } else { noMsgs(); }
+        }, noMsgs);
+        side.push(msgs);
       }
-      if (settings.w && sts[0].latitude && (!state.wx || started - state.wxAt > SLOW)) {
+      if (settings.w && sts[0].latitude && (!mine.wx || started - mine.wxAt > SLOW)) {
         side.push(A.fetchWeather(sts[0].latitude, sts[0].longitude).then(function (w) {
-          if (A.buildWeather(w)) { state.wx = w; state.wxAt = Date.now(); }   // Rohdaten; ausgewertet wird beim Anzeigen
+          if (A.buildWeather(w)) { mine.wx = w; mine.wxAt = Date.now(); }   // Rohdaten; ausgewertet wird beim Anzeigen
         }, function () {}));
       }
       // Regen-Hinweis aus dem Radar – wie auf dem TRMNL (Abfahrten und „Regenradar“)
-      if (settings.w && sts[0].latitude && A.inRadarRange(sts[0].latitude, sts[0].longitude) && (!state.radar || started - state.radarAt > RADAR_EVERY)) {
+      if (settings.w && sts[0].latitude && A.inRadarRange(sts[0].latitude, sts[0].longitude) && (!mine.radar || started - mine.radarAt > RADAR_EVERY)) {
         side.push(A.fetchRadar(sts[0].latitude, sts[0].longitude, Date.now()).then(function (r) {
-          if (r && Array.isArray(r.radar) && r.radar.length) { state.radar = r; state.radarAt = Date.now(); }
+          if (r && Array.isArray(r.radar) && r.radar.length) { mine.radar = r; mine.radarAt = Date.now(); }
         }, function () {}));
       }
-      Promise.all(side).then(render);   // Meldungen und Wetter kommen nach, ohne die Abfahrten aufzuhalten
+      // Meldungen und Wetter kommen nach, ohne die Abfahrten aufzuhalten (beim ersten Öffnen wartet lookAhead kurz auf die
+      // Meldungen: sie ändern Hinweise und Banner – Wetter und Radar nur die Zeile unter dem Titel)
+      Promise.all(side).then(function () { if (state === mine) { render(); } });
       return Promise.all(jobs).then(function (deps) {
+        if (state !== mine) { return null; }
         if (deps.some(function (d) { return d && d._http_error; })) {
-          state.error = "Haltestelle ungültig – bitte unter „Ändern“ prüfen.";
+          mine.error = "Haltestelle ungültig – bitte unter „Ändern“ prüfen.";
         } else if (deps.every(function (d) { return !Array.isArray(d); })) {
-          state.error = state.raw ? "Keine Verbindung zur MVG – angezeigt wird der Stand von " + hhmm(state.fetchedAt) + " Uhr." : "Die MVG ist gerade nicht erreichbar.";
+          mine.error = mine.raw ? "Keine Verbindung zur MVG – angezeigt wird der Stand von " + hhmm(mine.fetchedAt) + " Uhr." : "Die MVG ist gerade nicht erreichbar.";
         } else {
           var m = A.mergeDepartures(deps);
-          state.raw = m.deps; state.horizon = m.horizonMs; state.fetchedAt = Date.now(); state.error = null; state.failures = 0;
-          lookAhead(sts, m.deps, started);
+          mine.fetchedAt = Date.now(); mine.error = null; mine.failures = 0;
+          return lookAhead(mine, sts, m, started, msgs);
         }
-        if (state.error) { state.failures++; }
+        if (mine.error) { mine.failures++; }
       });
     }).catch(function () {
-      state.error = state.raw ? "Keine Verbindung – angezeigt wird der Stand von " + hhmm(state.fetchedAt) + " Uhr." : "Keine Verbindung.";
-      state.failures++;
+      if (state !== mine) { return; }
+      mine.error = mine.raw ? "Keine Verbindung – angezeigt wird der Stand von " + hhmm(mine.fetchedAt) + " Uhr." : "Keine Verbindung.";
+      mine.failures++;
     }).then(function () {
-      state.loading = false;
-      render();
+      mine.loading = false;
+      if (state === mine) { render(); }
     });
   }
 
-  // Abends/nachts: Linien, die im ~3-h-Fenster der MVG fehlen (149 „morgen 05:56“, N74 „erst 01:36“), aus den
-  // nächsten Fenstern holen – höchstens alle 10 Min., im Hintergrund; bis dahin zählt die letzte Vorausschau
-  var hourF = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-  function lookAhead(sts, deps, now) {
-    var hm = hourF.format(new Date(now)).split(":").map(Number), evening = hm[0] >= 18 || hm[0] < 5;
-    var key = sts.map(function (s) { return s.globalId; }).join(";");
-    if (!evening || sts.length !== 1) { state.ahead = null; return; }
-    var extra = state.ahead && state.ahead.key === key ? state.ahead.deps : [];
-    var known = new Set(deps.map(function (d) { return String(d.label); }));
-    state.raw = deps.concat(extra.filter(function (d) { return !known.has(String(d.label)) && (A.depTime(d) || 0) >= now; }));
-    if (state.ahead && state.ahead.key === key && now - state.ahead.at < SLOW) { return; }
-    var until = now + (((7 - hm[0] + 24) % 24) * 60 - hm[1]) * 60000;   // bis 7 Uhr früh
-    state.ahead = { key: key, at: now, deps: extra };
-    A.fetchAhead(sts[0].globalId, deps, now, until).then(function (more) {
-      if (!state.ahead || state.ahead.key !== key) { return; }
-      state.ahead.deps = more;
-      var have = new Set(state.raw.map(function (d) { return String(d.label); }));
-      state.raw = state.raw.concat(more.filter(function (d) { return !have.has(String(d.label)); }));
+  // Die MVG liefert je Abruf höchstens 30 Abfahrten – am Vogelweideplatz werktags eine Stunde. Deshalb weitere
+  // Fenster lückenlos dazulesen (wie das TRMNL-Plugin): tagsüber bis 2½ Stunden voraus, abends und nachts bis
+  // 7 Uhr früh (149 „morgen 05:56“, N74 „erst 01:41“). Gemerkte Fenster zählen sofort; gelesen wird im
+  // Hintergrund und höchstens alle 10 Min. – nicht bei jedem Laden (alle 30 s), siehe readAhead in logik.js.
+  // st: der Zustand, zu dem der Abruf gehört; m: die frische Liste {deps, horizonMs}; st.horizon: so weit ist die
+  // Liste lückenlos bekannt; msgs: Promise auf die Meldungen (oder null). Ergebnis: Promise, auf das load() vor dem
+  // Zeichnen wartet – oder null.
+  // Erstes Öffnen (noch nichts angezeigt): höchstens WAIT_AHEAD (abends und nachts WAIT_AHEAD_NIGHT) auf die weiteren
+  // Fenster, die Lage der Ziele und die Meldungen warten und dann einmal zeichnen (solange steht „Abfahrten werden
+  // geladen …“). Sonst stünde eine Sekunde lang die Anzeige aus der frischen Liste allein da und dann eine andere
+  // (Mo 20:24: „64 Harras“ als eigene Karte, mit den weiteren Fenstern nur Hinweis), und beim allerersten Öffnen
+  // sortierten sich die Karten bis zu dreimal um, sobald die Lage der Ziele ankommt.
+  function lookAhead(st, sts, m, now, msgs) {
+    var cold = !st.raw;   // noch nichts angezeigt
+    st.first = m; st.raw = m.deps; st.horizon = m.horizonMs;
+    var run = sts.length === 1 ? A.readAhead(sts[0].globalId, m, now) : null;   // mehrere Haltestellen: nur die frischen Listen (wie im Plugin)
+    var show = run ? run.known : m, holding = cold;
+    st.raw = show.deps; st.horizon = show.horizonMs;
+    var more = run && run.more ? run.more.then(function (got) {
+      if (state !== st) { return; }               // andere Haltestelle
+      if (st.first === m) {
+        show = got;
+        if (holding) { return; }                  // erstes Öffnen: gezeichnet wird unten, einmal
+        st.raw = got.deps; st.horizon = got.horizonMs;
+      } else if (st.first) {
+        lookAhead(st, sts, st.first, Date.now());   // inzwischen neu geladen: das Gelesene an die neuere Liste hängen
+      } else {
+        return;
+      }
       render();
+    }) : null;
+    if (!cold) { return null; }
+    st.raw = null;
+    var wait = A.aheadTarget(now) > now + A.COVER_MS ? WAIT_AHEAD_NIGHT : WAIT_AHEAD, until = Date.now() + wait;
+    var parts = [msgs || null];
+    if (more && run.known.horizonMs === m.horizonMs) { parts.push(more); }   // nichts gemerkt: auf die weiteren Fenster warten
+    placeAll(show.deps, until);   // Lage der Ziele aus der frischen Liste gleich anfragen
+    var ready = Promise.all(parts).then(function () { return placeAll(show.deps, until); });
+    return Promise.race([ready.then(null, function () {}), new Promise(function (ok) { setTimeout(ok, wait); })]).then(function () {
+      holding = false;   // MVG zu langsam: erst einmal, was da ist; der Rest kommt nach
+      if (!st.raw && st.first === m) { st.raw = show.deps; st.horizon = show.horizonMs; }
     });
   }
 
@@ -197,8 +234,7 @@
     if (Array.isArray(v) && typeof v[0] === "number" && typeof v[1] === "number") { return v; }
     if (v === 0) { return null; }                                   // gesucht, nicht gefunden
     if (!pending[name] && !(failed[name] > Date.now() - 10 * 60000) && Object.keys(pending).length < 4) {
-      pending[name] = true;
-      A.locate(name).then(function (p) {
+      pending[name] = A.locate(name).then(function (p) {
         coords[name] = p || 0;
         var keys = Object.keys(coords);
         if (keys.length > 400) { keys.slice(0, keys.length - 400).forEach(function (k) { delete coords[k]; }); }
@@ -210,6 +246,19 @@
       });
     }
     return null;
+  }
+  // Lage aller Ziele einer Liste anfragen (höchstens 4 Abfragen gleichzeitig, siehe coordsOf). Promise: erfüllt, sobald
+  // alle bekannt (oder gerade nicht zu bekommen) sind – oder spätestens, wenn eine Abfrage nach untilMs fertig wird.
+  function placeAll(deps, untilMs) {
+    var names = {};
+    deps.forEach(function (d) { if (d && d.destination) { names[d.destination] = 1; } });
+    var open = Object.keys(names).filter(function (n) {
+      coordsOf(n);
+      return !Object.prototype.hasOwnProperty.call(coords, n) && !(failed[n] > Date.now() - 10 * 60000);
+    });
+    var busy = Object.keys(pending).map(function (n) { return pending[n]; });
+    if (!open.length || !busy.length || Date.now() >= untilMs) { return Promise.resolve(); }
+    return Promise.race(busy).then(function () { return placeAll(deps, untilMs); });
   }
 
   // ---------- Darstellung ----------
@@ -309,11 +358,14 @@
     var dormant = [];
     var st0 = state.stations && state.stations[0];
     var stop = st0 && typeof st0.latitude === "number" && typeof st0.longitude === "number" ? [st0.latitude, st0.longitude] : null;
+    // graceMs: bis Ende der Abfahrtsminute; stop/coordsOf: Lage der Ziele („nur bis“ nur auf dem Weg);
+    // day: „danach“ endet an der Betriebspause – der 149 um 20:16 ist die letzte Fahrt, nicht „danach 05:56“
     var cards = A.buildCards(state.raw, now, hhmm, { maxWaitMs: MAX_WAIT, horizonMs: state.horizon, laterN: 4, dormant: dormant,
-                                                     stop: stop, coordsOf: coordsOf, graceMs: 60000 });   // bis Ende der Abfahrtsminute   // Lage der Ziele: „nur bis“ nur auf dem Weg
+                                                     stop: stop, coordsOf: coordsOf, graceMs: 60000, day: serviceDay });
     var night = false;
     if (!cards.length) {   // nachts: die ersten Fahrten des Morgens (wie im TRMNL-Plugin: „erste Fahrt“)
-      cards = A.buildCards(state.raw, now, hhmm, { horizonMs: state.horizon, laterN: 4, stop: stop, coordsOf: coordsOf, graceMs: 60000 });
+      cards = A.buildCards(state.raw, now, hhmm, { horizonMs: state.horizon, laterN: 4, stop: stop, coordsOf: coordsOf, graceMs: 60000,
+                                                   day: serviceDay });
       night = cards.length > 0 && cards.every(function (c) { return c.t - now >= 60 * 60000; });
       dormant = [];
     }
@@ -329,7 +381,7 @@
 
     if (settings.m && state.messages) { A.attachRestHints(dormant, state.messages, now, hhmm); }   // warum eine Linie (erst später) hier fährt
     // Zeilen je Linie: links stadteinwärts, rechts stadtauswärts (automatisch, siehe logik.js). Ruhende
-    // Richtungen kommen dazu – „heute keine Fahrt mehr · morgen 05:56“ wie „erst 01:36“ (Nachtbus), wie im Plugin.
+    // Richtungen kommen dazu – „heute keine Fahrt mehr · morgen 05:56“ wie „erst 01:41“ (Nachtbus), wie im Plugin.
     var shown = cards.concat(dormant);
     var st = state.stations && state.stations[0];
     var sides = settings.d && st && typeof st.latitude === "number" ? A.directionSides(shown, [st.latitude, st.longitude], coordsOf) : null;
@@ -364,6 +416,7 @@
 
   // ---------- Haltestelle wählen ----------
   var dlg = $("settings"), q = $("q"), opts = $("opts"), searchTimer = null, searchSeq = 0;
+  var listFor = null;   // zu welcher Eingabe die angezeigte Liste gehört ("" = ohne Eingabe: In der Nähe / zuletzt gewählt)
   var MODES = { UBAHN: ["U", "U-Bahn"], SBAHN: ["S", "S-Bahn"], TRAM: ["T", "Tram"], BUS: ["B", "Bus"], REGIONAL_BUS: ["B", "Bus"] };
   function recent() { return readJSON("abfahrt-zuletzt", []).filter(function (s) { return s && s.globalId && s.name; }); }
   function slim(s) { return { globalId: String(s.globalId), name: String(s.name), place: s.place ? String(s.place) : "", latitude: s.latitude, longitude: s.longitude,
@@ -385,9 +438,10 @@
     b.addEventListener("click", function () { pickStation(s); });
     return b;
   }
-  function message(text) { opts.textContent = ""; opts.appendChild(el("div", "opt-msg", text)); }
+  function message(text) { opts.textContent = ""; opts.appendChild(el("div", "opt-msg", text)); listFor = null; }
   function showStart() {   // ohne Eingabe: „In der Nähe“ und zuletzt gewählte Haltestellen
     opts.textContent = "";
+    listFor = "";
     if (navigator.geolocation) {
       var near = el("button", "opt opt--near", "📍 Haltestellen in meiner Nähe");
       near.type = "button";
@@ -407,6 +461,7 @@
       A.fetchNearby(pos.coords.latitude, pos.coords.longitude).then(function (list) {
         if (!list.length) { message("Keine Haltestelle in der Nähe gefunden."); return; }
         opts.textContent = "";
+        listFor = q.value.trim() ? null : "";
         opts.appendChild(el("div", "opt-head", "In der Nähe"));
         list.forEach(function (s) {
           var d = typeof s.distanceInMeters === "number" ? (s.distanceInMeters < 1000 ? Math.round(s.distanceInMeters / 10) * 10 + " m" : (s.distanceInMeters / 1000).toFixed(1).replace(".", ",") + " km") : "";
@@ -428,11 +483,13 @@
         if (seq !== searchSeq) { return; }
         if (!list.length) { message("Nichts gefunden – andere Schreibweise oder eine Adresse versuchen."); return; }
         opts.textContent = "";
+        listFor = text;
         list.forEach(function (s) { opts.appendChild(option(s)); });
       }, function () { if (seq === searchSeq) { message("Die MVG ist gerade nicht erreichbar."); } });
     }, 200);
   }
   function apply(h, station) {
+    clearTimeout(searchTimer); searchSeq++;   // eine noch wartende Suche gehört zur alten Eingabe
     h = String(h || "").trim().slice(0, LIMIT);
     if (!h) { return; }
     if (station) { store("abfahrt-st:" + h, JSON.stringify([station])); }   // genau die gewählte Haltestelle
@@ -461,11 +518,17 @@
   }
   function closeSettings() { if (dlg.close) { dlg.close(); } else { dlg.removeAttribute("open"); } }
   q.addEventListener("input", search);
-  $("setForm").addEventListener("submit", function (e) {   // Eingabetaste: erster Treffer bzw. mehrere mit „;“
+  // Eingabetaste: erster Treffer bzw. mehrere mit „;“. Nur aus einer Liste, die zur Eingabe gehört – ist die Suche
+  // noch unterwegs, stünden dort noch „Zuletzt gewählt“ oder die Treffer zur vorigen Eingabe. Dann sucht
+  // resolveStation (genauer Name vor dem ersten Treffer).
+  // Eine noch wartende Suche zählt dann nicht mehr: kein Abruf zu viel, keine Treffer im geschlossenen Dialog. Ohne Eingabe
+  // nimmt sie den ersten Eintrag unter „Zuletzt gewählt“.
+  $("setForm").addEventListener("submit", function (e) {
     e.preventDefault();
     var text = q.value.trim();
+    clearTimeout(searchTimer); searchSeq++;
     if (text.indexOf(";") >= 0) { apply(text, null); return; }
-    var first = opts.querySelector(".opt:not(.opt--near)");
+    var first = listFor === text ? opts.querySelector(".opt:not(.opt--near)") : null;
     if (first) { first.click(); } else if (text) { apply(text, null); }
   });
   function toggle() {

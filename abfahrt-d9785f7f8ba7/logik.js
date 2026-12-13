@@ -14,8 +14,19 @@
   var RADAR_API = "https://api.brightsky.dev/radar";
   var RADAR_BOX = [46.5, 55.5, 4.5, 15.5];   // ungefähre Reichweite des DWD-Radars; außerhalb nur Nullen
   var FRAME_MS = 5 * 60000, MMH_PER_UNIT = 0.12, WET_MMH = 0.2, DRY_FRAMES = 2;
-  var DEP_LIMIT = 80;                  // so viele Abfahrten liefert die MVG je Haltestelle höchstens
+  var DEP_LIMIT = 80;                  // angefragt – die MVG liefert seit Herbst 2026 je Abruf höchstens 30 (siehe COVER_MS)
+  var COVER_MS = 150 * 60000;          // so weit soll die Abfahrtsliste mindestens reichen: Folgezeiten auch im 20-Minuten-Takt,
+                                       // „letzte Fahrt“ (braucht 2 h Luft), stabile Anteile für Gabelungen. 30 Abfahrten sind am
+                                       // Vogelweideplatz werktags nur eine Stunde – deshalb Fenster an Fenster weiterlesen.
+  var FPW_DAYS = 7;                    // Meldungen „Fahrplanwechsel: …“ haben bei der MVG kein Enddatum – so viele Tage zeigen
   var LAST_MARGIN_MS = 2 * 3600000;    // „letzte Fahrt“ nur, wenn die Liste noch 2 h weiter reicht
+  var AHEAD_FROM_H = 18, AHEAD_UNTIL_H = 5;   // abends/nachts bis 7 Uhr früh weiterlesen: Linien, die erst später (wieder) fahren
+  var AHEAD_HOPS = 4;                  // höchstens so viele weitere Fenster je Kette, also in 10 Minuten (siehe readAhead)
+  var AHEAD_FRESH_MS = 10 * 60000, AHEAD_STALE_MS = 30 * 60000;   // weitere Fenster wiederverwenden / notfalls noch nehmen
+  var AHEAD_RETRY_MS = 2 * 60000, AHEAD_RETRY_MAX_MS = 10 * 60000;   // fiel ein weiteres Fenster aus: frühestens nach 2 Min. wieder
+                                       // versuchen (die Seite lädt alle 30 s); je weiterem Fehlschlag doppelt so lange, höchstens 10 Min.
+  var AHEAD_TRIES = 2;                 // weitere Fenster mit zwei Versuchen statt vier – fällt eines aus, liest ein späteres Laden
+                                       // am gemerkten Ende weiter; die frische Liste behält ihre vier
   var DEST_EXTRA = { bf: 1, bahnhof: 1, west: 1, ost: 1, nord: 1, "süd": 1, sued: 1 };
 
   // ---------- kleine Helfer ----------
@@ -38,10 +49,22 @@
     m.forEach(function (n, k) { out.push([k, n]); });
     return out.sort(function (a, b) { return b[1] - a[1]; });
   }
+  // Betriebstag (wechselt um 4 Uhr): Datum der Münchner Wanduhr, vor 4 Uhr der Vortag – wie im Plugin
+  // ((datetime in Europe/Berlin − 4 h).date()). Nicht 4 h als Zeitspanne abziehen: In den Nächten der Zeitumstellung
+  // läge die Grenze sonst um 3 bzw. 5 Uhr. Ergebnis „JJJJ-MM-TT“.
+  var dayF = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit",
+                                                 hour: "2-digit", hourCycle: "h23" });
+  function serviceDay(ms) {
+    var p = {};
+    dayF.formatToParts(new Date(ms)).forEach(function (x) { p[x.type] = x.value; });
+    return new Date(Date.UTC(+p.year, +p.month - 1, +p.day - (+p.hour % 24 < 4 ? 1 : 0))).toISOString().slice(0, 10);
+  }
   function asInt(v, dflt) { var n = parseFloat(v); return isFinite(n) ? Math.trunc(n) : dflt; }
   function uniq(list) { var seen = new Set(); return list.filter(function (x) { if (!x || seen.has(x)) { return false; } seen.add(x); return true; }); }
 
-  function direction(d) {   // „swm:20X30:G:H:016“ -> „H“ (Hin) bzw. „R“ (Rück)
+  // „swm:03064:G:H:017“ -> „H“ (Hin) bzw. „R“ (Rück). Die letzte Stelle ist das Fahrplanjahr (016 bis Dezember 2026,
+  // 017 danach) – sie wird nicht ausgewertet.
+  function direction(d) {
     var p = String(d.lineId || "").split(":");
     return p.length > 4 && (p[3] === "H" || p[3] === "R") ? p[3] : "";
   }
@@ -51,7 +74,10 @@
   }
   function words(x) {
     x = String(x || "").toLowerCase().replace(/\(.*?\)/g, " ");
-    return (x.match(/[^\s,\/.\-]+\.?/g) || []).map(function (w) { return [w.replace(/\.$/, ""), /\.$/.test(w)]; });
+    return (x.match(/[^\s,\/.\-]+\.?/g) || []).map(function (w) {   // „Dachau Bahnhof“ = „Dachau Bf.“
+      var s = w.replace(/\.$/, "");
+      return [s === "bahnhof" ? "bf" : s, /\.$/.test(w)];
+    });
   }
   // Dasselbe Ziel, nur anders geschrieben? („Unterföhr.Fichtenst.“ / „Unterföhring, Fichtenstraße“)
   function sameDest(a, b) {
@@ -91,7 +117,12 @@
   // ---------- Karten: eine je Linie + Richtung ----------
   // opts: {maxWaitMs, lines (Set, klein geschrieben), horizonMs, laterN, dormant (Array zum Füllen),
   //        stop ([lat, lon]), coordsOf (Ziel -> [lat, lon] | null),
-  //        graceMs (so lange nach der angegebenen Minute bleibt eine Fahrt stehen – die MVG liefert nur volle Minuten)}
+  //        graceMs (so lange nach der angegebenen Minute bleibt eine Fahrt stehen – die MVG liefert nur volle Minuten),
+  //        forks (false: Gabelungen – Ziel mit mindestens 40 % der Fahrten – bekommen keine eigene Karte, sondern
+  //               bleiben Hinweis „fährt nur bis …“; das Plugin nutzt das, wenn sonst der Platz nicht reicht.
+  //               Die Webseite hat keine Kartenobergrenze und lässt es bei true),
+  //        day (Funktion ms -> Betriebstag, serviceDay; damit enden die Folgezeiten „danach“ an der Betriebspause,
+  //             die nächste Fahrt wird nur bis dorthin gesucht, und „letzte Fahrt“ heißt: die letzte des Betriebstags)}
   // Mit stop/coordsOf: „fährt nur bis X“ nur, wenn X auf dem Weg zum Hauptziel liegt; liegt X in der
   // Gegenrichtung (Umleitung, Wendeschleife – Marathon 11. 10.: 19 „Einsteinstraße“ vom Steig Richtung
   // Berg am Laim), bekommt X eine eigene Karte (wie im TRMNL-Plugin).
@@ -133,19 +164,35 @@
     gs.forEach(function (g) { var r = rootOf(g); if (!merged.has(r)) { merged.set(r, []); } merged.get(r).push.apply(merged.get(r), g.trips); });
     var roots = Array.from(merged.keys()).sort(function (a, b) { return cmp(a.key, b.key); });
 
-    // Gabelung (S2 nach Petershausen bzw. Altomünster): Ziele mit ≥ 40 % der Fahrten eigene Karte
+    // Gabelung (S2 nach Petershausen bzw. Altomünster): Ziele mit ≥ 40 % der Fahrten eigene Karte.
+    // Anteile und Hauptziel nur aus der nahen Zukunft (COVER_MS ab der ersten Fahrt): Die MVG schreibt dasselbe Ziel
+    // weiter voraus oft anders (Tram 25: bis ~100 Min. „Grünwald“, danach „Grünwald, Derbolfinger Pl.“). Seit die Liste
+    // weiter reicht, hätte sonst die Fahrplan-Schreibweise die Mehrheit – mit Schein-Gabelung und falschem „nur bis“.
+    function destOf(x) { return x[1].destination || ""; }
+    function nearOf(trips) { return trips.filter(function (x) { return x[0] <= trips[0][0] + COVER_MS; }); }
     var split = [];
     roots.forEach(function (r) {
-      var trips = merged.get(r).slice().sort(byTime), clusters = [];
-      mostCommon(trips.map(function (x) { return x[1].destination || ""; })).forEach(function (e) {
+      var trips = merged.get(r).slice().sort(byTime), near = nearOf(trips), edge = trips[0][0] + COVER_MS, clusters = [];
+      // nach Häufigkeit in der nahen Zukunft; was nur weiter voraus vorkommt, dahinter (wie Counter.update im Plugin)
+      var order = counter(near.map(destOf)), ranked = [];
+      trips.forEach(function (x) { if (!order.has(destOf(x))) { order.set(destOf(x), 0); } });
+      order.forEach(function (n, k) { ranked.push([k, n]); });
+      ranked.sort(function (a, b) { return b[1] - a[1]; }).forEach(function (e) {
         if (!clusters.some(function (c) { return sameDest(e[0], c[0]); })) { clusters.push([e[0], []]); }
       });
       trips.forEach(function (x) {
-        var dst = x[1].destination || "";
+        var dst = destOf(x);
         clusters.find(function (c) { return c[0] === dst || sameDest(dst, c[0]); })[1].push(x);
       });
+      var nNear = function (c) { return c[1].filter(function (x) { return x[0] <= edge; }).length; };
       var far = clusters.slice(1).filter(function (c) { return away(c[0], clusters[0][0]); });   // Gegenrichtung: nie „nur bis“
-      var big = clusters.filter(function (c) { return far.indexOf(c) < 0 && c[1].length >= 2 && c[1].length * 5 >= trips.length * 2; });
+      // Gabelung nur, wenn sich die Ziele abwechseln: Kurzläufer erst nach der letzten nahen Fahrt des Hauptziels
+      // (21 nachts 00:57/01:17 nur bis Max-Weber-Platz) bleiben auf dessen Karte (wie im Plugin)
+      var mainLast = clusters[0][1].reduce(function (m, x) { return x[0] <= edge && x[0] > m ? x[0] : m; }, 0);
+      var big = opts.forks === false ? [] :
+        clusters.filter(function (c) {
+          return far.indexOf(c) < 0 && nNear(c) >= 2 && nNear(c) * 5 >= near.length * 2 && (c === clusters[0] || c[1][0][0] < mainLast);
+        });
       if (!big.length) { big = clusters.slice(0, 1); }
       if (big.length + far.length < 2) { split.push(trips); return; }
       clusters.forEach(function (c) { if (big.indexOf(c) < 0 && far.indexOf(c) < 0) { big[0][1].push.apply(big[0][1], c[1]); } });
@@ -153,25 +200,46 @@
     });
 
     var cards = [];
+    function pause(a, b) { return !!opts.day && b - a > LAST_MARGIN_MS && opts.day(b) !== opts.day(a); }   // Betriebspause dazwischen?
     split.forEach(function (trips) {
       var first = trips[0][1];
       var sort = [TYPE_RANK[first.transportType] || 9, pad4(first.label)];
-      var mainDest = mostCommon(trips.map(function (x) { return x[1].destination || ""; }))[0][0];
+      // Hauptziel aus der nahen Zukunft – hat sie nur wenige Fahrten (nachts: 00:37 Westfriedhof, dann 00:57/01:17 nur
+      // bis Max-Weber-Platz), aus der ganzen Liste: „Westfriedhof · fährt nur bis Max-Weber-Platz“ (wie transform.py)
+      var pool = nearOf(trips), mainDest = mostCommon((pool.length >= 4 ? pool : trips).map(destOf))[0][0];
       var dc = counter(trips.map(function (x) { return (x[1].destination || "").toLowerCase(); }));
       // fährt erst nach der Wartezeit wieder: ruhende Richtung (z. B. 149 nach Betriebsschluss)
       if (opts.maxWaitMs != null && trips[0][0] > nowMs + opts.maxWaitMs) {
         var nx = trips.find(function (x) { return !x[1].cancelled; });
-        if (opts.dormant && nx) {
+        // nur bis zum Listenende: Fahrten aus dem Mitternachts-Block dahinter (N27 01:05 am Mittag) sind unsicher
+        if (opts.dormant && nx && (opts.horizonMs == null || nx[0] <= opts.horizonMs)) {
           opts.dormant.push({ line: String(first.label), badge: shortLabel(first.label), type: first.transportType || "BUS",
                               destination: mainDest, t: nx[0], dormant: true, dests: dc, sort: sort });
         }
         return;
       }
-      // groß: die nächste Fahrt, die nicht ausfällt; fallen alle aus, bleibt die Karte durchgestrichen
-      var iNxt = trips.findIndex(function (x) { return !x[1].cancelled; });
+      // groß: die nächste Fahrt, die nicht ausfällt; fallen alle aus, bleibt die Karte durchgestrichen. Gesucht wird nur
+      // bis zur Betriebspause: Fällt die letzte Fahrt des Abends aus, steht sie durchgestrichen da – nicht die Fahrt von
+      // morgen früh als nächste Abfahrt.
+      var cut = trips.length;
+      for (var ci = 1; ci < trips.length; ci++) { if (pause(trips[ci - 1][0], trips[ci][0])) { cut = ci; break; } }
+      var iNxt = trips.slice(0, cut).findIndex(function (x) { return !x[1].cancelled; });
       var allCancelled = iNxt < 0, nxt = allCancelled ? trips[0] : trips[iNxt], gone = allCancelled ? [] : trips.slice(0, iNxt);
       var t = nxt[0], d = nxt[1];
-      var later = trips.filter(function (x) { return x[0] > t; }).slice(0, laterN);
+      // Folgezeiten („danach“). Was erst nach der Betriebspause fährt (anderer Betriebstag und über zwei Stunden
+      // später), gehört nicht dazu: Der 149 um 20:16 ist die letzte Fahrt – „danach 05:56“ wäre irreführend; die
+      // Linie erscheint dann als ruhende Karte („morgen 05:56“). Dieselbe Minute zweimal (S1-Flügelzug: ein Zug, zwei
+      // Einträge) zählt einmal; eine Fahrt hinter dem Listenende mit über zwei Stunden Abstand (Ausreißer von Mitternacht)
+      // gehört nicht unter „danach“.
+      var later = [], prev = t;
+      for (var k = 0; k < trips.length; k++) {
+        var lt = trips[k][0];
+        if (lt <= prev) { continue; }
+        if (later.length === laterN ||
+            (lt - prev > LAST_MARGIN_MS && (pause(prev, lt) || (opts.horizonMs != null && lt > opts.horizonMs)))) { break; }
+        later.push(trips[k]);
+        prev = lt;
+      }
       var texts = hintTexts(d);
       if (mainDest && d.destination && !sameDest(d.destination, mainDest) &&
           !texts.some(function (x) { return x.toLowerCase().indexOf("nur bis") >= 0; })) {
@@ -186,7 +254,10 @@
         destination: mainDest || d.destination || "", t: t, live: !!d.realtime, cancelled: allCancelled,
         platform: d.platform, delay: asInt(d.delayInMinutes, 0),
         later: later.map(function (x) { return { t: x[0], cancelled: !!x[1].cancelled }; }),
-        last: !later.length && opts.horizonMs != null && opts.horizonMs - t >= LAST_MARGIN_MS,
+        // „letzte Fahrt“: die letzte des Betriebstags – die Liste muss in den nächsten Betriebstag reichen (oder 3 h weit);
+        // sonst bekäme tagsüber jede Linie mit 2–3 Stunden Pause und der N74 um 05:11 den Zusatz (wie im Plugin)
+        last: !later.length && opts.horizonMs != null && opts.horizonMs - t >= LAST_MARGIN_MS &&
+              (!opts.day || opts.day(opts.horizonMs) !== opts.day(t) || opts.horizonMs - t >= 3 * 3600000),
         hint: uniq(texts).join(" · ") || null, dests: dc, sort: sort
       });
     });
@@ -205,7 +276,7 @@
   // ---------- stadteinwärts / stadtauswärts – automatisch ----------
   // Liegt das Ziel von der Haltestelle aus in Richtung Marienplatz (Winkel unter 90°), ist es
   // stadteinwärts. Je Linie stehen die beiden Richtungen dann links und rechts – auch bei Linien,
-  // die die Stadt umfahren (X30): die Richtung mit dem kleineren Winkel kommt nach links.
+  // die die Stadt umfahren (Bus 64, früher X30): die Richtung mit dem kleineren Winkel kommt nach links.
   var CENTER = [48.13725, 11.57542];   // Marienplatz
   function flat(p, ref) { return [(p[1] - ref[1]) * Math.cos(ref[0] * Math.PI / 180), p[0] - ref[0]]; }
   function distKm(a, b) { var v = flat(b, a); return Math.sqrt(v[0] * v[0] + v[1] * v[1]) * 111.2; }
@@ -283,9 +354,16 @@
       var spans = arr(m.incidentDurations).length ? m.incidentDurations : [{ from: m.validFrom, to: m.validTo }];
       var span = spans.find(function (s) { return s && typeof s === "object" && num(s.from, 0) <= horizon && num(s.to, 9e15) >= nowMs; });
       if (!span) { return; }
-      var starts = num(span.from, 0);
-      out.push([[m.type !== "INCIDENT" ? 1 : 0, starts], {
-        lines: hit.slice(0, 4).join(" · ") + (hit.length > 4 ? " …" : ""), title: clean(m.title),
+      var starts = num(span.from, 0), title = clean(m.title);
+      // „Fahrplanwechsel: Tausch der Linienäste im Münchner Osten“ (13. 12. 2026) hat kein Enddatum und hinge sonst
+      // für immer an beiden 21-Karten. Solche Meldungen nur FPW_DAYS zeigen und hinter alles andere einreihen –
+      // eine Umleitung oder Baustelle derselben Linie geht vor (wie im TRMNL-Plugin).
+      // Erkannt am Anfang des Titels, auch „Zum Fahrplanwechsel: …“, als ganzes Wort (re.match(r"(zum\s+)?fahrplanwechsel\b")
+      // im Plugin – \b dort mit Umlauten, daher hier ausgeschrieben); befristet nur mit bekanntem Beginn.
+      var fpw = /^(zum\s+)?fahrplanwechsel(?![0-9a-z_\u00b5\u00c0-\u024f])/.test(title.toLowerCase());
+      if (fpw && starts && nowMs - starts > FPW_DAYS * 86400000) { return; }
+      out.push([[m.type !== "INCIDENT" ? 1 : 0, fpw ? 1 : 0, starts], {
+        lines: hit.slice(0, 4).join(" · ") + (hit.length > 4 ? " …" : ""), title: title,
         from: starts <= nowMs ? null : starts, hit: hit, description: clean(m.description || "")
       }]);
     });
@@ -442,13 +520,13 @@
   }
 
   // ---------- Abrufe ----------
-  function getJSON(url, params, timeoutMs) {
+  function getJSON(url, params, timeoutMs, tries) {
     var q = params ? "?" + Object.keys(params).filter(function (k) { return params[k] !== undefined && params[k] !== ""; })
       .map(function (k) { return encodeURIComponent(k) + "=" + encodeURIComponent(params[k]); }).join("&") : "";
     var ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
     var timer = ctl ? setTimeout(function () { ctl.abort(); }, timeoutMs || 8000) : null;
-    // Serverfehler und Verbindungsfehler: bis zu 4 Versuche mit kurzer Pause, alle innerhalb derselben Frist
-    // (14. 10. morgens beantwortete die MVG jede zweite Abfahrten-Abfrage mit 500 – wie im TRMNL-Plugin)
+    // Serverfehler und Verbindungsfehler: bis zu 4 (bzw. tries) Versuche mit kurzer Pause, alle innerhalb derselben
+    // Frist (14. 10. morgens beantwortete die MVG jede zweite Abfahrten-Abfrage mit 500 – wie im TRMNL-Plugin)
     function attempt(n) {
       return fetch(url + q, { headers: { Accept: "application/json" }, signal: ctl ? ctl.signal : undefined,
                               credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" })
@@ -458,11 +536,22 @@
           return r.json();
         })
         .catch(function (e) {
-          if (n >= 3 || (ctl && ctl.signal.aborted)) { throw e; }
+          if (n >= (tries || 4) - 1 || (ctl && ctl.signal.aborted)) { throw e; }
           return new Promise(function (ok) { setTimeout(ok, 150 * (n + 1)); }).then(function () { return attempt(n + 1); });
         });
     }
     return attempt(0).finally(function () { if (timer) { clearTimeout(timer); } });
+  }
+  // Heißt eine Haltestelle genau wie die Eingabe, ist sie gemeint: Die Suche der MVG nennt bei „Laim“ zuerst
+  // „Berg am Laim“ – aber nur am selben Ort wie der erste Treffer („Flughafen“ heißt auch eine Haltestelle in
+  // Nürnberg). hits: die Antwort der Suche, wie sie kommt (wie resolve_station im Plugin).
+  function exactStation(hits, query) {
+    var q = String(query || "").trim().toLowerCase(), list = arr(hits), first = list[0];
+    var place = first && typeof first === "object" && first.place != null ? first.place : null;
+    return list.find(function (h) {
+      return h && typeof h === "object" && h.type === "STATION" && h.globalId && String(h.name || "").trim().toLowerCase() === q &&
+             (h.place != null ? h.place : null) === place;
+    }) || null;
   }
   // Haltestelle aus Name, Adresse oder Global-ID
   function resolveStation(query) {
@@ -474,6 +563,8 @@
     return getJSON(API + "/locations", { query: q }).then(function (hits) {
       hits = arr(hits).filter(function (h) { return h && typeof h === "object"; });
       if (!hits.length) { return null; }
+      var exact = exactStation(hits, q);
+      if (exact) { return exact; }
       if (hits[0].type === "STATION" && hits[0].globalId) { return hits[0]; }
       var first = hits[0];
       if (first.latitude && first.longitude) {
@@ -486,7 +577,10 @@
   }
   function searchStations(query) {
     return getJSON(API + "/locations", { query: query }).then(function (hits) {
-      return arr(hits).filter(function (h) { return h && h.type === "STATION" && h.globalId && h.name; }).slice(0, 8);
+      var list = arr(hits).filter(function (h) { return h && h.type === "STATION" && h.globalId && h.name; });
+      var exact = exactStation(hits, query);   // steht oben: Die Eingabetaste nimmt den ersten Treffer
+      if (exact) { list.splice(list.indexOf(exact), 1); list.unshift(exact); }
+      return list.slice(0, 8);
     });
   }
   function fetchNearby(lat, lon) {   // auf ~100 m gerundet: genauer muss die MVG den Standort nicht kennen
@@ -501,33 +595,182 @@
       return h ? [h.latitude, h.longitude] : null;
     });
   }
-  function fetchDepartures(globalId, types, offsetMin) {
-    return getJSON(API + "/departures", { globalId: globalId, limit: DEP_LIMIT, transportTypes: types || "", offsetInMinutes: offsetMin });
+  function fetchDepartures(globalId, types, offsetMin, tries) {
+    return getJSON(API + "/departures", { globalId: globalId, limit: DEP_LIMIT, transportTypes: types || "", offsetInMinutes: offsetMin }, 8000, tries);
   }
-  // Abends und nachts liefert die MVG oft nur ~3 h: Linien, die heute enden (149) oder erst später fahren
-  // (Nachtbus N74), fehlen darin. Lückenlos weiterlesen – das nächste Fenster beginnt, wo das vorige endet –,
-  // höchstens zwei Fenster, bis 7 Uhr früh. Fällt eines aus, ist Schluss (lieber nichts als eine falsche
-  // erste Fahrt). Liefert die Abfahrten der Linien, die in deps fehlen (wie transform.py).
-  function fetchAhead(globalId, deps, nowMs, untilMs) {
-    var known = new Set(deps.map(function (d) { return String(d.label); }));
-    var reach = robustHorizon(deps.map(depTime)) || 0, out = [], seen = new Set();
-    function hop(n) {
-      if (n >= 2 || !reach || reach >= untilMs) { return Promise.resolve(out); }
-      return fetchDepartures(globalId, "", Math.max(0, Math.floor((reach - nowMs) / 60000))).then(function (r) {
-        var list = arr(r), end = robustHorizon(list.map(depTime)) || 0;
-        if (!list.length || end <= reach) { return out; }
-        list.forEach(function (d) {
-          if (!d || typeof d !== "object" || known.has(String(d.label))) { return; }
-          var k = JSON.stringify([d.tripId || d.destination, d.label, d.plannedDepartureTime]);
-          if (!seen.has(k)) { seen.add(k); out.push(d); }
-        });
-        reach = end;
-        return hop(n + 1);
-      }, function () { return out; });
+  // ---------- Weiterlesen: die Liste Fenster an Fenster verlängern (wie run() in transform.py) ----------
+  // Die MVG liefert je Abruf höchstens 30 Abfahrten: am Vogelweideplatz werktags eine Stunde, abends und nachts
+  // zwei bis fünf. Deshalb lückenlos weiterlesen – das nächste Fenster beginnt, wo das vorige endet: tagsüber bis
+  // COVER_MS (genug Folgezeiten je Richtung, „letzte Fahrt“, stabile Gabelungen), abends und nachts bis 7 Uhr
+  // früh – dann stehen auch Linien da, die heute enden (149 „morgen 05:56“) oder erst später fahren (Nachtbus
+  // N74 „erst 01:41“). Alles Gelesene zählt, je Linie und Richtung. Fällt ein Fenster aus, ist Schluss: lieber
+  // keine Karte als eine falsche erste Fahrt.
+  var hmF = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  function localHM(ms) { return hmF.format(new Date(ms)).split(":").map(Number); }   // [Stunde, Minute] in München
+  function aheadTarget(nowMs) {   // bis wohin die Liste reichen soll
+    var target = nowMs + COVER_MS, hm = localHM(nowMs);
+    if (hm[0] >= AHEAD_FROM_H || hm[0] < AHEAD_UNTIL_H) {
+      var morning = nowMs - nowMs % 60000 + (((7 - hm[0] + 24) % 24) * 60 - hm[1]) * 60000;   // 7 Uhr früh
+      morning += (7 - localHM(morning)[0]) * 3600000;                                           // Nacht der Zeitumstellung
+      target = Math.max(target, morning);
     }
-    return hop(0);
+    return target;
   }
-  function fetchMessages() { return getJSON(API + "/messages", null, 12000); }
+  // Schlüssel einer Fahrt zum Entdoppeln (dep_key im Plugin) – an der Naht steht dieselbe Fahrt in beiden Fenstern: die
+  // tripId – oder, solange die MVG keine vergeben hat, Ziel, Linie, Planzeit und Richtung (eine Ringlinie fährt zur selben
+  // Minute in beide Richtungen). Die tripId vergibt die MVG erst rund 20 Min. vor der Abfahrt: dieselbe Fahrt kann einmal
+  // mit, einmal ohne stehen – deshalb zusätzlich immer ohne tripId vergleichen (plain_key im Plugin).
+  function plainKey(d) { return JSON.stringify([d.destination, d.label, d.plannedDepartureTime, direction(d)]); }
+  function depKey(d) { return d.tripId ? JSON.stringify([d.tripId, d.label, d.plannedDepartureTime]) : plainKey(d); }
+
+  // Eine Kette weiterer Fenster, Schritt für Schritt – die Abrufe macht der Aufrufer (readAhead; in den Tests
+  // ohne Netz). cached: das zuletzt Gemerkte dieser Haltestelle {at, step, from, deps, reach, done, hops, old} oder nichts;
+  // first: die frische Liste {deps, horizonMs} (mergeDepartures); targetMs: bis wohin (aheadTarget).
+  // Gemerkt: at = Beginn der Kette (von vorn gelesen), step = Beginn der laufenden 10 Minuten mit höchstens AHEAD_HOPS
+  // Abrufen (= at, außer die Kette wurde fortgesetzt), hops = Abrufe darin, done = fertig (Ziel erreicht oder nichts Weiteres).
+  //   next()   -> offsetInMinutes des nächsten Abrufs – oder null: nichts (mehr) zu lesen
+  //   take(r)  -> Antwort einarbeiten (keine Liste: Abruf ausgefallen); true = weiterlesen
+  //   failed() -> ist ein Abruf ausgefallen?
+  //   result() -> {deps, horizonMs, cache}: die Liste samt weiteren Fenstern, wie weit sie lückenlos reicht,
+  //               und – wenn sich etwas geändert hat – der neue Stand zum Merken
+  // Die Seite lädt alle 30 s neu (das Plugin alle 5 Min.), deshalb zwei Unterschiede zum Plugin:
+  // – AHEAD_HOPS gilt je Kette, nicht je Lauf: Gemerktes ist 10 Min. frisch, also höchstens vier weitere Abrufe
+  //   in 10 Min. – auch an großen Knoten, wo vier Fenster nicht bis COVER_MS reichen. Das Plugin liest dort gar
+  //   nicht weiter (es zeigt die Abfahrtstafel); die Webseite zeigt auch dort Karten und hat sonst nur die
+  //   nächsten Minuten (Hauptbahnhof, So 13. 12. mittags: 30 Abfahrten = 20 Min., mit vier Fenstern mehr 90 Min.).
+  // – Gemerkt wird auch die frische Liste von damals („from“ = ihr Anfang, nicht ihr Ende). Rutscht das
+  //   Listenende einmal zurück (eine Fahrt taucht wieder auf), schließt das Gemerkte trotzdem lückenlos an –
+  //   das Plugin liest dann neu, hier wären das bis zu vier Abrufe alle 30 s.
+  // – „Nichts Weiteres“ (leere Antwort, kein Fortschritt) gleich am Anfang einer neuen Kette zählt wie ein Ausfall,
+  //   solange das Gemerkte noch brauchbar ist (bis 30 Min.): Sonst verdrängte eine einzelne leere Antwort das
+  //   Gemerkte und sperrte das Weiterlesen für 10 Min. (das Plugin merkt sich in dem Fall nichts).
+  // Wie im Plugin: Wird die Kette nach 10 Min. neu gelesen und reicht sie (noch) nicht so weit wie die alte – ein
+  // Fenster fiel aus –, bleibt das Ende der alten (höchstens 30 Min. alt, „old“) stehen, bis die neue so weit reicht.
+  // Wie im Plugin (S6): Kam die Kette in ihren 10 Minuten nicht bis zum Ziel (AHEAD_HOPS reichen abends um 18 Uhr nur bis
+  // 3–6 Uhr früh; langsame MVG), wird sie danach nicht von vorn gelesen, sondern hinten fortgesetzt – mit neuen AHEAD_HOPS
+  // Abrufen für die nächsten 10 Minuten; nach 30 Min. (ab ihrem Beginn) doch von vorn. Anders als im Plugin zählt für das
+  // Alter des alten Endes, wann es zuletzt weitergelesen wurde (step): Die Seite zeigt das Gemerkte, bevor sie weiterliest –
+  // sonst fehlten beim Fortsetzen ein, zwei Sekunden lang die ruhenden Karten (149 „morgen 05:56“).
+  function aheadChain(cached, first, nowMs, targetMs) {
+    var horizon = first.horizonMs;
+    var usable = !!cached && cached.from <= horizon;              // schließt lückenlos an die neue Liste an
+    var step = usable ? cached.step || cached.at : 0;
+    var keep = usable && nowMs - cached.at < AHEAD_STALE_MS;      // Gemerktes notfalls noch brauchbar
+    var fresh = keep && nowMs - step < AHEAD_FRESH_MS;            // höchstens alle 10 Min. AHEAD_HOPS Abrufe
+    var cont = !fresh && keep && !cached.done && cached.reach > horizon;   // nicht fertig: hinten fortsetzen
+    var go = fresh || cont;                                       // das Gemerkte gilt weiter (sonst von vorn)
+    var ahead = go ? cached.deps.slice() : [], reach = go ? cached.reach : horizon;
+    var done = go ? cached.done : false, hops = fresh ? cached.hops : 0, grown = false, stopped = false, failed = false;
+    var old = go ? cached.old : (usable ? { at: step, deps: cached.deps, reach: cached.reach } : null);   // Ende der vorigen Kette
+    if (old && nowMs - old.at >= AHEAD_STALE_MS) { old = null; }
+    return {
+      next: function () {
+        if (stopped || done || reach >= targetMs || hops >= AHEAD_HOPS) { return null; }
+        return Math.max(0, Math.floor((reach - nowMs) / 60000));
+      },
+      take: function (r) {
+        var list = arr(r).filter(function (d) { return d && typeof d === "object"; });
+        var edge = robustHorizon(list.map(depTime));
+        if (edge === null || edge <= reach) {
+          // die MVG hat nichts Weiteres (anders als ein ausgefallener Abruf) – am Anfang einer neuen Kette mit
+          // brauchbarem Gemerkten: wie ein Ausfall (nächster Versuch nach AHEAD_RETRY_MS)
+          done = Array.isArray(r) && (go || grown || !keep);
+          failed = !done;
+          stopped = true;
+          return false;
+        }
+        ahead = ahead.concat(list); reach = edge; grown = true; hops++;
+        return true;
+      },
+      failed: function () { return failed; },
+      result: function () {
+        var entry = null, use = ahead, to = reach, tail = old;
+        if (grown || (done && !go)) {   // reichte es nicht bis zum Ziel, liest das nächste Laden dort weiter (nicht done)
+          entry = { at: go ? cached.at : nowMs, from: go ? cached.from : nowMs, step: fresh ? step : nowMs,
+                    deps: go ? ahead : first.deps.concat(ahead), reach: reach, done: done || reach >= targetMs, hops: hops };
+          // altes Ende merken, solange die neue Kette nicht fertig ist (wie im Plugin)
+          if (old && !(done || reach >= targetMs) && old.reach > reach) { entry.old = { at: old.at, deps: old.deps, reach: old.reach }; }
+        }
+        if (!grown) {
+          if (go) {
+            cached.done = cached.done || done;
+            if (cont && done) { cached.step = nowMs; }   // fortgesetzt, die MVG hat nichts Weiteres: 10 Min. Ruhe
+          } else if (keep) { use = cached.deps; to = cached.reach; tail = null; }   // MVG gerade nicht erreichbar: das zuletzt Gelesene
+        }
+        // Ende der alten Kette hinter dem neu Gelesenen – auch schon vor dem Neulesen (!keep), sonst wird die Liste an
+        // großen Knoten abends alle 30 Min. kurz kürzer
+        if (!(tail && tail.reach > to && (grown || go || !keep))) { tail = null; }
+        // Gemerkte Fenster können bis zu 10 (notfalls 30) Minuten alt sein: Im Bereich der frischen Liste gilt nur
+        // diese; frisch Gelesenes schließt an der Naht an (dieselbe Fahrt steht in beiden Fenstern – einmal nehmen).
+        var floor = grown && !go ? nowMs : horizon;
+        var deps = first.deps.slice(), seen = new Set(), plain = new Set();
+        deps.forEach(function (d) { seen.add(depKey(d)); plain.add(plainKey(d)); });
+        function add(d) {
+          var t = depTime(d);
+          if (t === null || t < floor) { return; }
+          var k = depKey(d), p = plainKey(d);
+          if (seen.has(k) || plain.has(p)) { return; }
+          seen.add(k); plain.add(p);
+          deps.push(d);
+        }
+        use.forEach(add);
+        if (tail) { tail.deps.forEach(function (d) { if (d && typeof d === "object" && (depTime(d) || 0) > to) { add(d); } }); }
+        var end = tail ? tail.reach : to;
+        return { deps: deps, horizonMs: use.length || tail ? Math.max(horizon, end) : horizon, cache: entry };   // so weit lückenlos bekannt
+      }
+    };
+  }
+  // je Haltestelle (globalId): das Gemerkte / die Kette, die gerade liest (Promise) / wann zuletzt ein Fenster ausfiel und
+  // wie oft nacheinander
+  var AHEAD = new Map(), aheadBusy = new Map(), aheadFailed = new Map();
+  // Die frische Liste einer Haltestelle um die weiteren Fenster ergänzen. Ergebnis: {known, more} –
+  // known = {deps, horizonMs} mit dem, was schon gemerkt ist (sofort anzeigen); more = Promise auf dasselbe
+  // mit den neu gelesenen Fenstern, oder null, wenn nichts zu lesen ist (Gemerktes frisch und vollständig, oder
+  // gerade erst ist ein Fenster ausgefallen: dann frühestens nach 2 Min. wieder, nach jedem weiteren Fehlschlag doppelt
+  // so lange – 2, 4, 8, höchstens 10 Min.). Liest schon eine Kette dieser Haltestelle (Haltestelle gewechselt und gleich
+  // zurück, die Seite lud währenddessen neu): kein zweiter Abruf – more hängt deren Ergebnis an diese Liste, sobald es da ist.
+  // fetchWindow(offsetMin) -> Promise: nur für Tests; sonst fetchDepartures (mit AHEAD_TRIES Versuchen).
+  function readAhead(globalId, first, nowMs, fetchWindow) {
+    if (!first.horizonMs) { return { known: { deps: first.deps, horizonMs: first.horizonMs }, more: null }; }
+    var target = aheadTarget(nowMs), chain = aheadChain(AHEAD.get(globalId), first, nowMs, target);
+    function out() {
+      var r = chain.result();
+      if (r.cache) {
+        if (AHEAD.size > 10 && !AHEAD.has(globalId)) { AHEAD.clear(); }
+        AHEAD.set(globalId, r.cache);
+      }
+      return { deps: r.deps, horizonMs: r.horizonMs };
+    }
+    var known = out(), f = aheadFailed.get(globalId), running = aheadBusy.get(globalId);
+    if (running) {
+      var again = function () { chain = aheadChain(AHEAD.get(globalId), first, nowMs, target); return out(); };
+      return { known: known, more: running.then(again, again) };
+    }
+    var wait = f ? Math.min(AHEAD_RETRY_MS * Math.pow(2, f.n - 1), AHEAD_RETRY_MAX_MS) : 0;
+    if (chain.next() === null || (f && nowMs - f.at < wait)) {
+      return { known: known, more: null };
+    }
+    function hop() {
+      var off = chain.next();
+      if (off === null) { return Promise.resolve(); }
+      return (fetchWindow ? fetchWindow(off) : fetchDepartures(globalId, "", off, AHEAD_TRIES))
+        .then(function (r) { return chain.take(r) ? hop() : null; }, function () { chain.take(null); });
+    }
+    function finish() {
+      aheadBusy.delete(globalId);
+      if (chain.failed()) {
+        var p = aheadFailed.get(globalId);
+        aheadFailed.set(globalId, { at: nowMs, n: p ? Math.min(p.n + 1, 9) : 1 });
+      } else {
+        aheadFailed.delete(globalId);
+      }
+      return out();
+    }
+    var more = hop().then(finish, finish);
+    aheadBusy.set(globalId, more);
+    return { known: known, more: more };
+  }
+  function fetchMessages() { return getJSON(API + "/messages", null, 12000, 2); }   // ~370 KB: höchstens 2 Versuche
   function fetchWeather(lat, lon) {
     return getJSON(WEATHER_API, { latitude: lat, longitude: lon, timezone: "Europe/Berlin",
                                   current: "temperature_2m,weather_code,is_day", minutely_15: "precipitation",
@@ -539,17 +782,24 @@
     return getJSON(RADAR_API, { lat: (+lat).toFixed(5), lon: (+lon).toFixed(5), distance: 2000, format: "plain",
                                 date: iso(first), last_date: iso(first + 125 * 60000) });
   }
-  // mehrere Haltestellen zusammenführen: eine Fahrt nur einmal, innerhalb einer Haltestelle nie aussortieren
-  // Ende einer Abfahrtsliste ohne einzelne Ausreißer am Ende (wie robust_horizon in transform.py): Am Karlsplatz
-  // kamen 79 Abfahrten bis 17:55 und eine um 00:01 – mit 00:01 als Ende stünde „letzte Fahrt“ an Linien, die um 18 Uhr fahren
+  // Ende einer Abfahrtsliste ohne Ausreißer am Ende (wie robust_horizon in transform.py): Am Karlsplatz kamen
+  // 79 Abfahrten bis 17:55 und eine um 00:01 – mit 00:01 als Ende stünde „letzte Fahrt“ an Linien, die um 18 Uhr
+  // fahren, und weitergelesen würde erst ab 00:01. Seit die MVG nur noch 30 Abfahrten liefert, hängen an Knoten
+  // oft zwei bis neun Fahrten von Mitternacht am Ende (Rotkreuzplatz: … 09:25, 00:00, 00:00; Max-Weber-Platz: 20 bis
+  // 09:52, dann 7 ab 00:12). Abgeschnitten wird deshalb ein Block in der hinteren Hälfte hinter einer großen Lücke.
+  // Echte Lücken weiter vorn (Tram nachts 01:26 → 04:30) bleiben; liegt eine echte Nachtlücke hinten, kostet das nur
+  // ein Fenster mehr beim Weiterlesen.
   function robustHorizon(times) {
     var ts = times.filter(function (x) { return typeof x === "number"; }).sort(function (a, b) { return a - b; });
     if (ts.length < 3) { return ts.length ? ts[ts.length - 1] : null; }
     var gaps = ts.slice(1).map(function (t, i) { return t - ts[i]; }).sort(function (a, b) { return a - b; });
-    var typical = gaps[Math.floor(gaps.length / 2)];
-    while (ts.length > 2 && ts[ts.length - 1] - ts[ts.length - 2] > Math.max(30 * 60000, 4 * typical)) { ts.pop(); }
+    var limit = Math.max(30 * 60000, 4 * gaps[Math.floor(gaps.length / 2)]);
+    for (var i = Math.max(ts.length - Math.max(1, Math.floor(ts.length / 2)), 2); i < ts.length; i++) {
+      if (ts[i] - ts[i - 1] > limit) { return ts[i - 1]; }
+    }
     return ts[ts.length - 1];
   }
+  // mehrere Haltestellen zusammenführen: eine Fahrt nur einmal, innerhalb einer Haltestelle nie aussortieren
   function mergeDepartures(results) {
     var deps = [], seen = new Set(), horizons = [];
     results.forEach(function (r) {
@@ -557,7 +807,7 @@
       var mine = [];
       r.forEach(function (d) {
         if (!d || typeof d !== "object") { return; }
-        var k = JSON.stringify([d.tripId || d.destination, d.label, d.plannedDepartureTime]);
+        var k = depKey(d);
         if (seen.has(k)) { return; }
         mine.push(k);
         deps.push(d);
@@ -573,7 +823,9 @@
     API: API, buildCards: buildCards, isLeft: isLeft, parseTerms: parseTerms, buildAlerts: buildAlerts,
     attachHints: attachHints, attachRestHints: attachRestHints, buildWeather: buildWeather, sameDest: sameDest, direction: direction,
     shortLabel: shortLabel, stripDirection: stripDirection, resolveStation: resolveStation,
-    searchStations: searchStations, fetchDepartures: fetchDepartures, fetchAhead: fetchAhead, fetchNearby: fetchNearby, locate: locate,
+    searchStations: searchStations, exactStation: exactStation, fetchDepartures: fetchDepartures, fetchNearby: fetchNearby, locate: locate,
+    readAhead: readAhead, aheadChain: aheadChain, aheadTarget: aheadTarget, COVER_MS: COVER_MS, AHEAD_HOPS: AHEAD_HOPS,
+    serviceDay: serviceDay,
     directionSides: directionSides, packRows: packRows, angleToCenter: angleToCenter, headingGap: headingGap, distKm: distKm, fetchMessages: fetchMessages,
     fetchWeather: fetchWeather, mergeDepartures: mergeDepartures, depTime: depTime, robustHorizon: robustHorizon,
     fetchRadar: fetchRadar, inRadarRange: inRadarRange, radarSeries: radarSeries, modelSeries: modelSeries, rainHint: rainHint
