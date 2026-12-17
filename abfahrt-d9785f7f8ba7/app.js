@@ -38,7 +38,7 @@
   var SLOW = 10 * 60000;       // Meldungen (~370 KB) und Wetter nur alle 10 Min.
   var RADAR_EVERY = 5 * 60000; // Regenradar: neues Bild alle 5 Min.
   var RADAR_STALE = 30 * 60000; // älteres Radar nicht mehr verwenden (dann Wettermodell)
-  var TICK = 10000;            // Countdown alle 10 s neu rechnen – ohne Abruf
+  var TICK = 10000;            // Countdown alle 10 s neu rechnen – ohne Abruf, ausgerichtet auf die volle Minute
 
   var timeF = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   var secF = new Intl.DateTimeFormat("de-DE", { timeZone: "Europe/Berlin", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
@@ -263,11 +263,13 @@
 
   // ---------- Darstellung ----------
   var firstTrip = false;   // nachts: die angezeigten Fahrten sind die ersten des Morgens
-  // Die MVG liefert nur volle Minuten: „13:15“ fährt irgendwann zwischen 13:15:00 und 13:15:59. Deshalb aufrunden –
-  // „jetzt“ ist die Abfahrtsminute selbst, 30 s vorher heißt es „in 1 Min.“ (vorher kam „jetzt“ eine Minute zu früh)
+  // Volle Minuten bis zum Beginn der angesagten Minute, abgerundet (siehe minutesUntil in logik.js): Die Bahn fährt auch
+  // einmal eine Minute vor Plan, und die MVG sagt das nicht voraus. „jetzt“ ist erst die Abfahrtsminute selbst (12. 10.: sonst
+  // kam es eine Minute zu früh), die Minute davor heißt „gleich“.
   function countdown(t, now) {
-    var m = Math.ceil((t - now) / 60000);
-    if (m < 1) { return "jetzt"; }
+    var m = A.minutesUntil(t, now);
+    if (t <= now) { return "jetzt"; }
+    if (m < 1) { return "gleich"; }
     if (m < 60) { return "in " + m + " Min."; }
     var h = Math.floor(m / 60), r = m % 60;
     return "in " + h + " Std." + (r ? " " + r + " Min." : "");
@@ -287,7 +289,7 @@
     }
     var next = el("div", "next");
     next.appendChild(el("span", "time" + (c.cancelled ? " x" : ""), hhmm(c.t)));
-    var soon = !c.cancelled && c.t - now <= 2 * 60000;   // rot wie bisher bei „jetzt“ bis „in 2 Min.“ (aufgerundet)
+    var soon = !c.cancelled && A.minutesUntil(c.t, now) <= 2;   // rot: „in 2 Min.“, „in 1 Min.“, „gleich“, „jetzt“
     next.appendChild(el("span", "count" + (soon ? " count--soon" : ""), c.cancelled ? "fällt aus" : (firstTrip ? "erste Fahrt · " : "") + countdown(c.t, now)));
     box.appendChild(next);
     // Verspätung in Worten: die Uhrzeit ist schon die tatsächliche – „+3“ daneben liest man leicht als „3 dazurechnen“
@@ -559,11 +561,17 @@
   $("title").addEventListener("click", openSettings);
 
   // ---------- Takt ----------
-  setInterval(function () {
+  // Auf volle 10 s ausgerichtet (nicht setInterval ab dem Öffnen): Alle Zeiten der MVG sind volle Minuten, der Countdown
+  // wechselt also genau zur vollen Minute – sonst stünde „in 4 Min.“ bis zu 10 s zu lang da. Nach dem Aufwecken richtet
+  // sich der Takt von selbst wieder aus.
+  function nextTick() { setTimeout(tick, TICK - Date.now() % TICK + 20); }
+  function tick() {
+    nextTick();
     if (document.visibilityState !== "visible") { return; }
     render();
     if (Date.now() >= nextDue()) { load(); }
-  }, TICK);
+  }
+  nextTick();
   document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") { render(); load(); } });
   window.addEventListener("pageshow", function (e) { if (e.persisted) { load(); } });
 

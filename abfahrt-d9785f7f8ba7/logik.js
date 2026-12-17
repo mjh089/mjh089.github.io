@@ -34,6 +34,10 @@
     var t = d.realtimeDepartureTime || d.plannedDepartureTime;
     return typeof t === "number" ? t : null;
   }
+  // „in N Min.“: volle Minuten bis zum Beginn der angesagten Minute – abgerundet. Die MVG schneidet die Sekunden ab und
+  // sagt nicht voraus, dass eine Bahn zu früh dran ist: Sie nennt dann die Planzeit (gemessen am 17. 12. 2026: eine 21 fuhr
+  // 66 s vor Plan ab). Aufgerundet, wie noch in minutes_until im Plugin, verspräche „in 4 Min.“ bis zu einer Minute zu viel.
+  function minutesUntil(t, nowMs) { return Math.max(0, Math.floor((t - nowMs) / 60000)); }
   function pad4(s) { s = String(s); while (s.length < 4) { s = "0" + s; } return s; }
   function cmp(a, b) {   // Tupel vergleichen wie in Python
     for (var i = 0; i < Math.min(a.length, b.length); i++) {
@@ -827,7 +831,7 @@
     readAhead: readAhead, aheadChain: aheadChain, aheadTarget: aheadTarget, COVER_MS: COVER_MS, AHEAD_HOPS: AHEAD_HOPS,
     serviceDay: serviceDay,
     directionSides: directionSides, packRows: packRows, angleToCenter: angleToCenter, headingGap: headingGap, distKm: distKm, fetchMessages: fetchMessages,
-    fetchWeather: fetchWeather, mergeDepartures: mergeDepartures, depTime: depTime, robustHorizon: robustHorizon,
+    fetchWeather: fetchWeather, mergeDepartures: mergeDepartures, depTime: depTime, minutesUntil: minutesUntil, robustHorizon: robustHorizon,
     fetchRadar: fetchRadar, inRadarRange: inRadarRange, radarSeries: radarSeries, modelSeries: modelSeries, rainHint: rainHint
   };
 })(window);
